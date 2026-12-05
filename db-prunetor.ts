@@ -5,11 +5,12 @@
 *	(~/.local/share/opencode/opencode.db). Runs on startup in a nested Worker
 *	off the backend event loop (workerData marker, never parentPort, to avoid
 *	a double run). Verifies integrity, prunes sessions inactive > data_keep_days
-*	(ON DELETE CASCADE removes all their tables; event_sequence is swept
-*	explicitly), refreshes stats, and compacts (VACUUM +
-*	WAL truncate) only when the DB is at least vacuum_at_gb; a small DB skips
-*	VACUUM but still truncates the WAL (also on a no-prune run). Safe while
-*	opencode is live (WAL).
+*	(ON DELETE CASCADE removes all their tables; in v2 the live session table is
+*	session_v2, while migrated v1 sessions remain in session — both are pruned;
+*	event_sequence is swept explicitly), refreshes stats, and compacts (VACUUM +
+*	WAL truncate) when free pages exceed VACUUM_FREE_PERCENT or the DB is at
+*	least vacuum_at_gb; otherwise it refreshes stats and truncates the WAL
+*	(also on a no-prune run). Safe while opencode is live (WAL).
 *
 *	Install: cp db-prunetor.ts ~/.config/opencode/plugins/db-prunetor.ts
 *	Config:  ~/.config/opencode/db-prunetor.jsonc
@@ -25,14 +26,14 @@
 *	}
 *
 *	@name db-prunetor
-*	@version 1.1.30
+*	@version 1.1.32
 *	@author Alejandro Carraretto
 *	@assistant Hy3
 *	@license AGPL-3.0
-*	@compatibility OpenCode v1
+*	@compatibility OpenCode v2
 */
 
-import type { Plugin } from "@opencode-ai/plugin" ;
+import { Plugin } from "@opencode/plugin" ;
 import { Database } from "bun:sqlite" ;
 import { appendFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs" ;
 import { homedir } from "node:os" ;
@@ -63,6 +64,10 @@ const LOG_LEVEL =
 	INFO   : 2,
 	DEBUG  : 3
 } as const ;
+
+// Reclaim space once free pages exceed this share of the file, even when the
+// prune deleted nothing; vacuum_at_gb stays as an absolute-size trigger.
+const VACUUM_FREE_PERCENT = 20 ;
 
 // ─── Interfaces ────────────────────────────────────────────────────────────
 
@@ -257,61 +262,123 @@ class DbPrunetor
 		return ok ;
 	}
 
+	// True when a table is present in this database
+	protected hasTable( name : string ) : boolean
+	{
+		const row = this.db!.prepare(
+			"SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?"
+		).get( name ) as { ok? : number } | null ;
+
+		return !! row ;
+	}
+
+	// Build the prune statements for the tables that actually exist. v2 keeps
+	// the live sessions in session_v2 while sessions migrated from v1 stay in
+	// session; both cascade to their messages and parts. Projects are never
+	// deleted: opencode keeps the current project row alive for session
+	// creation, and dropping an empty one breaks new sessions with FK errors.
+	protected pruneStatements( days : number ) : string[]
+	{
+		const cutoff = `strftime( '%s', 'now', '-' || ${ days } || ' days' ) * 1000` ;
+		const statements : string[] = [] ;
+
+		for ( const table of [ "session", "session_v2" ] )
+		{
+			if ( ! this.hasTable( table ) ) continue ;
+
+			statements.push( `DELETE FROM ${ table } WHERE time_updated < ${ cutoff } ;` ) ;
+
+			if ( table == "session_v2" ) continue ;
+
+			statements.push(
+				`UPDATE ${ table } SET parent_id = NULL WHERE parent_id IS NOT NULL AND parent_id NOT IN ( SELECT id FROM ${ table } ) ;`
+			) ;
+		}
+
+		return statements ;
+	}
+
 	// One transaction, foreign-key cascade does the work. opencode's schema
 	// declares ON DELETE CASCADE for every child of session and project, so a
 	// single DELETE FROM session drags parts, messages, the event journal,
 	// session metadata and the sessions' own children with it. event_sequence
 	// has no FK to session (event cascades from it), so it is swept
-	// explicitly; dangling parent_id links are cleared too. Projects are never
-	// deleted: opencode keeps the current project row alive for session
-	// creation, and dropping an empty one breaks new sessions with FK errors.
+	// explicitly; dangling parent_id links are cleared too.
 	protected prune( days : number ) : number
 	{
-		const cutoff = `strftime( '%s', 'now', '-' || ${ days } || ' days' ) * 1000` ;
 		const before = ( this.db!.prepare( "SELECT total_changes() AS c" ).get() as { c : number } ).c ;
+		const sweep  =
+			`DELETE FROM event_sequence
+			 WHERE aggregate_id NOT IN ( SELECT id FROM session )
+			   AND aggregate_id NOT IN ( SELECT id FROM session_v2 ) ;` ;
 
-		this.db!.exec(
-			`BEGIN ;
-			 DELETE FROM session WHERE time_updated < ${ cutoff } ;
-			 UPDATE session SET parent_id = NULL WHERE parent_id IS NOT NULL AND parent_id NOT IN ( SELECT id FROM session ) ;
-			 DELETE FROM event_sequence WHERE aggregate_id NOT IN ( SELECT id FROM session ) ;
-			 COMMIT ;`
-		) ;
+		const statements = this.pruneStatements( days ) ;
+
+		if ( this.hasTable( "session_v2" ) )
+			statements.push( sweep ) ;
+		else if ( this.hasTable( "session" ) )
+			statements.push(
+				`DELETE FROM event_sequence WHERE aggregate_id NOT IN ( SELECT id FROM session ) ;`
+			) ;
+
+		this.db!.exec( `BEGIN ; ${ statements.join( "\n" ) } COMMIT ;` ) ;
 
 		return ( this.db!.prepare( "SELECT total_changes() AS c" ).get() as { c : number } ).c - before ;
+	}
+
+	// True when the free-page share or the absolute size justifies a VACUUM.
+	// Free pages pile up after deletes and are never reused for a smaller file,
+	// so the share matters even when this run pruned nothing.
+	protected needsVacuum() : boolean
+	{
+		const pages = this.db!.prepare( "PRAGMA page_count" ).get() as { page_count : number } ;
+		const free  = this.db!.prepare( "PRAGMA freelist_count" ).get() as { freelist_count : number } ;
+
+		const freePercent = pages.page_count > 0
+			? ( free.freelist_count / pages.page_count ) * 100
+			: 0 ;
+
+		const dbBytes = ( () =>
+		{
+			try { return statSync( this.config.store_path ).size ; }
+			catch { return 0 ; }
+		} )() ;
+
+		const threshold = this.config.vacuum_at_gb * 1024 * 1024 * 1024 ;
+		const needed    = freePercent >= VACUUM_FREE_PERCENT || ( threshold > 0 && dbBytes >= threshold ) ;
+
+		log( LOG_LEVEL.DEBUG,
+			`Vacuum check | free: ${ freePercent.toFixed( 1 ) }% (${ free.freelist_count }/${ pages.page_count }) | ` +
+			`size: ${ fileSize( this.config.store_path ) } | needed: ${ needed }` ) ;
+
+		return needed ;
 	}
 
 	// Reclaim space — but only when no other instance holds the DB. opencode
 	// may run several instances sharing one DB over WAL; a closing instance
 	// must not block or fail while siblings are live. VACUUM runs with a short
 	// busy_timeout so a busy DB (another instance) fails fast and defers
-	// instead of blocking; gated by vacuum_at_gb, so a small DB skips VACUUM
-	// and just refreshes stats + truncates the WAL.
+	// instead of blocking; skipped when neither the free share nor the size
+	// justifies it, in which case stats are refreshed and the WAL truncated.
 	protected compact() : void
 	{
 		try
 		{
 			this.db!.exec( "PRAGMA busy_timeout = 1000" ) ;
 
-			const dbBytes  = ( () =>
-			{
-				try { return statSync( this.config.store_path ).size ; }
-				catch { return 0 ; }
-			} )() ;
-
-			const threshold = this.config.vacuum_at_gb * 1024 * 1024 * 1024 ;
-
-			if ( threshold > 0 && dbBytes < threshold )
-			{
-				this.db!.exec( "PRAGMA optimize" ) ;
-				this.db!.exec( "PRAGMA wal_checkpoint(TRUNCATE)" ) ;
-			}
-			else
+			if ( this.needsVacuum() )
 			{
 				this.db!.exec( "PRAGMA page_size = 8192 ; VACUUM" ) ;
 				this.db!.exec( "PRAGMA wal_checkpoint(TRUNCATE)" ) ;
 
 				log( LOG_LEVEL.INFO, "VACUUM + WAL checkpoint done" ) ;
+			}
+			else
+			{
+				this.db!.exec( "PRAGMA optimize" ) ;
+				this.db!.exec( "PRAGMA wal_checkpoint(TRUNCATE)" ) ;
+
+				log( LOG_LEVEL.DEBUG, "VACUUM skipped | free pages below threshold" ) ;
 			}
 		}
 		catch ( err )
@@ -422,16 +489,9 @@ class DbPrunetor
 			const deleted = this.prune( this.config.data_keep_days ) ;
 
 			if ( deleted === 0 )
-			{
-				// Nothing to prune — truncate the WAL cheaply so it stays bounded
-				this.db!.exec( "PRAGMA wal_checkpoint(TRUNCATE)" ) ;
-
 				log( LOG_LEVEL.INFO, "No prune needed" ) ;
-				completed = true ;
-				return ;
-			}
-
-			log( LOG_LEVEL.INFO, `Pruned rows total: ${ deleted }` ) ;
+			else
+				log( LOG_LEVEL.INFO, `Pruned rows total: ${ deleted }` ) ;
 
 			this.compact() ;
 			this.report() ;
@@ -471,30 +531,39 @@ if ( IS_PRUNE_WORKER )
 // ─── Plugin ────────────────────────────────────────────────────────────────
 
 // Plugin entry: orchestration only. Spawns the prune Worker (off the backend
-// event loop) so the heavy VACUUM never blocks startup.
-export default ( async () =>
-{
-	const opts = loadConfig() ;
-
-	if ( ! opts.enabled )
+// event loop) so the heavy VACUUM never blocks startup. The returned cleanup
+// terminates the worker when the plugin unloads.
+export default Plugin.define( {
+	id : "db-prunetor" ,
+	async setup() : Promise< () => void >
 	{
-		log( LOG_LEVEL.INFO, "Disabled" ) ;
-		return {} ;
-	}
+		const opts = loadConfig() ;
 
-	log( LOG_LEVEL.INFO, "Initialized" ) ;
-	notify( "Pruning opencode database… (background)" ) ;
+		if ( ! opts.enabled )
+		{
+			log( LOG_LEVEL.INFO, "Disabled" ) ;
+			return () => {} ;
+		}
 
-	try
-	{
-		const worker = new Worker( new URL( import.meta.url ), { workerData : { dbPrunetorRole : "prune", config : opts } } ) ;
-	}
-	catch ( err )
-	{
-		log( LOG_LEVEL.ERROR, `Pruning failed: ${ ( err as Error ).message }` ) ;
-	}
+		log( LOG_LEVEL.INFO, "Initialized" ) ;
+		notify( "Pruning opencode database… (background)" ) ;
 
-	return {} ;
-} ) satisfies Plugin ;
+		let worker : Worker | null = null ;
+
+		try
+		{
+			worker = new Worker( new URL( import.meta.url ), { workerData : { dbPrunetorRole : "prune", config : opts } } ) ;
+		}
+		catch ( err )
+		{
+			log( LOG_LEVEL.ERROR, `Pruning failed: ${ ( err as Error ).message }` ) ;
+		}
+
+		return () =>
+		{
+			try { void worker?.terminate() ; } catch {}
+		} ;
+	}
+} ) ;
 
 // ─── END ──────────────────────────────────────────────────────────────
