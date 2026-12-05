@@ -28,7 +28,7 @@
 *	}
 *
 *	@name db-prunetor
-*	@version 1.1.33
+*	@version 1.1.34
 *	@author Alejandro Carraretto
 *	@assistant Hy3
 *	@license AGPL-3.0
@@ -41,7 +41,7 @@ import { randomUUID } from "node:crypto" ;
 import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs" ;
 import { homedir } from "node:os" ;
 import { isAbsolute, join } from "node:path" ;
-import { threadId, workerData, Worker } from "node:worker_threads" ;
+import { workerData, Worker } from "node:worker_threads" ;
 
 // ─── Paths ─────────────────────────────────────────────────────────────────
 
@@ -98,7 +98,6 @@ interface PruneWorkerData
 interface LockOwner
 {
 	pid : number ;
-	threadId : number ;
 	token : string ;
 	created : number ;
 }
@@ -523,7 +522,6 @@ class DbPrunetor
 	{
 		const payload = JSON.stringify( {
 			pid : process.pid ,
-			threadId ,
 			token : this.lockToken ,
 			created : Date.now() ,
 		} ) ;

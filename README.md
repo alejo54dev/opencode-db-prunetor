@@ -1,6 +1,6 @@
 # DB Prunetor (keep opencode's brain lean)
 
-![Version](https://img.shields.io/badge/version-1.1.33-blue)
+![Version](https://img.shields.io/badge/version-1.1.34-blue)
 ![License](https://img.shields.io/badge/license-AGPL%203.0-blue)
 ![OpenCode v2](https://img.shields.io/badge/OpenCode-v2-purple)
 
@@ -151,4 +151,4 @@ Less is more. :)
 
 ## 📄 License
 
-AGPL-3.0 — version 1.1.33
+AGPL-3.0 — version 1.1.34
