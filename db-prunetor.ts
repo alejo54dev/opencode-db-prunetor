@@ -5,12 +5,14 @@
 *	(~/.local/share/opencode/opencode.db). Runs on startup in a nested Worker
 *	off the backend event loop (workerData marker, never parentPort, to avoid
 *	a double run). Verifies integrity, prunes sessions inactive > data_keep_days
-*	(ON DELETE CASCADE removes all their tables; in v2 the live session table is
-*	session_v2, while migrated v1 sessions remain in session — both are pruned;
-*	event_sequence is swept explicitly), refreshes stats, and compacts (VACUUM +
-*	WAL truncate) when free pages exceed VACUUM_FREE_PERCENT or the DB is at
-*	least vacuum_at_gb; otherwise it refreshes stats and truncates the WAL
-*	(also on a no-prune run). Safe while opencode is live (WAL).
+*	(ON DELETE CASCADE removes their messages and parts; in v2 the live session
+*	table is session_v2, while migrated v1 sessions remain in session — both are
+*	pruned; the event journal is swept only for the pruned session ids, and the
+*	non-cascade references are cleaned explicitly), refreshes stats, and
+*	compacts (VACUUM + WAL truncate) when free pages exceed VACUUM_FREE_PERCENT
+*	or the DB is at least vacuum_at_gb with free pages; otherwise it refreshes
+*	stats and truncates the WAL (also on a no-prune run). Safe while opencode
+*	is live (WAL).
 *
 *	Install: cp db-prunetor.ts ~/.config/opencode/plugins/db-prunetor.ts
 *	Config:  ~/.config/opencode/db-prunetor.jsonc
@@ -21,7 +23,7 @@
 *		"enabled": true,             // master switch
 *		"data_keep_days": 30,        // delete sessions inactive > N days (and all their data)
 *		// "store_path":             // optional override db path; auto-detected if omitted
-*		"vacuum_at_gb": 1,           // only VACUUM when db file >= N GB; 0 = always vacuum after a prune
+*		"vacuum_at_gb": 1,           // VACUUM when free pages >= 20% or db >= N GB with free pages; 0 disables the size trigger
 *		"log_level": "info",         // "silent" | "error" | "info" | "debug"
 *	}
 *
@@ -35,10 +37,11 @@
 
 import { Plugin } from "@opencode/plugin" ;
 import { Database } from "bun:sqlite" ;
-import { appendFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs" ;
+import { randomUUID } from "node:crypto" ;
+import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs" ;
 import { homedir } from "node:os" ;
 import { isAbsolute, join } from "node:path" ;
-import { workerData, Worker } from "node:worker_threads" ;
+import { threadId, workerData, Worker } from "node:worker_threads" ;
 
 // ─── Paths ─────────────────────────────────────────────────────────────────
 
@@ -69,6 +72,11 @@ const LOG_LEVEL =
 // prune deleted nothing; vacuum_at_gb stays as an absolute-size trigger.
 const VACUUM_FREE_PERCENT = 20 ;
 
+// A lock older than this is stale. Worker threads share the process pid, so a
+// killed worker cannot be detected with kill(pid, 0); the parent also removes
+// its own lock when the worker exits.
+const LOCK_TTL_MS = 60 * 60 * 1000 ;
+
 // ─── Interfaces ────────────────────────────────────────────────────────────
 
 interface Config
@@ -84,6 +92,15 @@ interface PruneWorkerData
 {
 	dbPrunetorRole? : string ;
 	config? : Config ;
+	lockToken? : string ;
+}
+
+interface LockOwner
+{
+	pid : number ;
+	threadId : number ;
+	token : string ;
+	created : number ;
 }
 
 // ─── Global Helpers ──────────────────────────────────────────────────────────
@@ -140,11 +157,17 @@ function log( level : number, message : string ) : void
 	catch {}
 }
 
-// Print a line straight to the terminal (not the log file) so the user sees
-// that maintenance is running in the background at startup, instead of a silent job.
-function notify( message : string ) : void
+// Remove a lock only when it still belongs to this token. The parent uses it
+// when the maintenance worker exits or crashes, because worker threads share
+// the process pid and would otherwise leave the lock behind.
+function releaseOwnLock( lock : string, token : string ) : void
 {
-	try { process.stdout.write( message + "\n" ) ; }
+	try
+	{
+		const owner = JSON.parse( readFileSync( lock, "utf-8" ) ) as Partial<LockOwner> ;
+
+		if ( owner.token == token ) rmSync( lock, { force : true } ) ;
+	}
 	catch {}
 }
 
@@ -210,11 +233,13 @@ class DbPrunetor
 {
 	private config : Config ;
 	private db : Database | null = null ;
+	private lockToken : string ;
 
 	// Initialize: store config, no side effects, no DB open
-	constructor( config : Config )
+	constructor( config : Config, lockToken : string = randomUUID() )
 	{
 		this.config = config ;
+		this.lockToken = lockToken ;
 	}
 
 	// Open the database on this ephemeral connection. Every performance and
@@ -225,19 +250,12 @@ class DbPrunetor
 	{
 		this.db = new Database( path ) ;
 		this.db.exec(
-			`PRAGMA journal_mode       = WAL ;
-			 PRAGMA journal_size_limit = 0 ;
-			 PRAGMA wal_autocheckpoint = 1000 ;
-			 PRAGMA auto_vacuum        = OFF ;
-			 PRAGMA synchronous        = NORMAL ;
-			 PRAGMA temp_store         = MEMORY ;
-			 PRAGMA cache_size         = 25000 ;
-			 PRAGMA cache_spill        = ON ;
-			 PRAGMA automatic_index    = ON ;
-			 PRAGMA foreign_keys       = ON ;
-			 PRAGMA defer_foreign_keys = OFF ;
-			 PRAGMA threads            = 4 ;
-			 PRAGMA busy_timeout       = 5000 ;`
+			`PRAGMA journal_mode = WAL ;
+			 PRAGMA synchronous  = NORMAL ;
+			 PRAGMA busy_timeout = 5000 ;
+			 PRAGMA foreign_keys = ON ;
+			 PRAGMA temp_store   = FILE ;
+			 PRAGMA cache_size   = -16384 ;`
 		) ;
 	}
 
@@ -272,6 +290,12 @@ class DbPrunetor
 		return !! row ;
 	}
 
+	// SQL predicate selecting the sessions that this run will prune.
+	protected cutoffPredicate( days : number ) : string
+	{
+		return `time_updated > 0 AND time_updated < strftime( '%s', 'now', '-' || ${ days } || ' days' ) * 1000` ;
+	}
+
 	// Build the prune statements for the tables that actually exist. v2 keeps
 	// the live sessions in session_v2 while sessions migrated from v1 stay in
 	// session; both cascade to their messages and parts. Projects are never
@@ -279,47 +303,89 @@ class DbPrunetor
 	// creation, and dropping an empty one breaks new sessions with FK errors.
 	protected pruneStatements( days : number ) : string[]
 	{
-		const cutoff = `strftime( '%s', 'now', '-' || ${ days } || ' days' ) * 1000` ;
+		const where = this.cutoffPredicate( days ) ;
 		const statements : string[] = [] ;
+		const pruned = [ "session", "session_v2" ].filter( t => this.hasTable( t ) ) ;
 
-		for ( const table of [ "session", "session_v2" ] )
+		// Session ids this run prunes. Every statement that targets a pruned
+		// session must run BEFORE the DELETE FROM session statements, otherwise
+		// the subquery is already empty and jobs, automations and blobs survive
+		// pointing at a deleted session.
+		const ids = pruned.map( t => `SELECT id FROM ${ t } WHERE ${ where }` ) ;
+		const idList = ids.join( " UNION " ) ;
+
+		// The event journal has no FK to the session tables; delete only the
+		// aggregates owned by the sessions being pruned. A blanket "not in any
+		// session" would also wipe project-level aggregates such as
+		// worktree.resolved.
+		if ( ids.length && this.hasTable( "event_sequence" ) )
+			statements.push(
+				`DELETE FROM event_sequence WHERE aggregate_id IN ( ${ idList } ) ;`
+			) ;
+
+		// Non-FK references to sessions.
+		if ( ids.length && this.hasTable( "job" ) )
+			statements.push(
+				`DELETE FROM job WHERE session_id IN ( ${ idList } ) OR child_session_id IN ( ${ idList } ) ;`
+			) ;
+
+		if ( ids.length && this.hasTable( "automation" ) )
+			statements.push(
+				`UPDATE automation SET session_id = NULL, last_message_id = NULL WHERE session_id IN ( ${ idList } ) ;`
+			) ;
+
+		if ( ids.length && this.hasTable( "blob_v2" ) )
+			statements.push(
+				`DELETE FROM blob_v2 WHERE session_id IN ( ${ idList } ) ;`
+			) ;
+
+		// Delete the sessions last: the FK cascade removes their messages,
+		// parts, inbox and blob_ref rows. Then clear dangling parent/fork links.
+		for ( const table of pruned )
 		{
-			if ( ! this.hasTable( table ) ) continue ;
+			statements.push( `DELETE FROM ${ table } WHERE ${ where } ;` ) ;
 
-			statements.push( `DELETE FROM ${ table } WHERE time_updated < ${ cutoff } ;` ) ;
+			if ( table == "session_v2" )
+			{
+				statements.push(
+					`UPDATE session_v2 SET parent_id = NULL WHERE parent_id IS NOT NULL AND parent_id NOT IN ( SELECT id FROM session_v2 ) ;`
+				) ;
+				statements.push(
+					`UPDATE session_v2 SET fork_session_id = NULL WHERE fork_session_id IS NOT NULL AND fork_session_id NOT IN ( SELECT id FROM session_v2 ) ;`
+				) ;
+			}
+			else
+				statements.push(
+					`UPDATE ${ table } SET parent_id = NULL WHERE parent_id IS NOT NULL AND parent_id NOT IN ( SELECT id FROM ${ table } ) ;`
+				) ;
+		}
 
-			if ( table == "session_v2" ) continue ;
+		// blob_ref cascades from session_v2, but the raw blob does not: after
+		// the prune it stays behind with no reference. Run after the session
+		// deletes (so the refs are gone) and only for old rows, so an upload in
+		// progress (blob written, ref not yet inserted) survives.
+		if ( this.hasTable( "blob" ) && this.hasTable( "blob_ref" ) )
+		{
+			const cutoff = `strftime( '%s', 'now', '-' || ${ days } || ' days' ) * 1000` ;
 
 			statements.push(
-				`UPDATE ${ table } SET parent_id = NULL WHERE parent_id IS NOT NULL AND parent_id NOT IN ( SELECT id FROM ${ table } ) ;`
+				`DELETE FROM blob
+				 WHERE time_created < ${ cutoff }
+				   AND hash NOT IN ( SELECT hash FROM blob_ref ) ;`
 			) ;
 		}
 
 		return statements ;
 	}
 
-	// One transaction, foreign-key cascade does the work. opencode's schema
-	// declares ON DELETE CASCADE for every child of session and project, so a
-	// single DELETE FROM session drags parts, messages, the event journal,
-	// session metadata and the sessions' own children with it. event_sequence
-	// has no FK to session (event cascades from it), so it is swept
-	// explicitly; dangling parent_id links are cleared too.
+	// One transaction. Foreign-key cascade removes the messages, parts and
+	// instruction rows of each pruned session; the event journal and the non-FK
+	// references are handled by pruneStatements. Projects are never touched.
 	protected prune( days : number ) : number
 	{
 		const before = ( this.db!.prepare( "SELECT total_changes() AS c" ).get() as { c : number } ).c ;
-		const sweep  =
-			`DELETE FROM event_sequence
-			 WHERE aggregate_id NOT IN ( SELECT id FROM session )
-			   AND aggregate_id NOT IN ( SELECT id FROM session_v2 ) ;` ;
 
 		const statements = this.pruneStatements( days ) ;
-
-		if ( this.hasTable( "session_v2" ) )
-			statements.push( sweep ) ;
-		else if ( this.hasTable( "session" ) )
-			statements.push(
-				`DELETE FROM event_sequence WHERE aggregate_id NOT IN ( SELECT id FROM session ) ;`
-			) ;
 
 		this.db!.exec( `BEGIN ; ${ statements.join( "\n" ) } COMMIT ;` ) ;
 
@@ -345,7 +411,8 @@ class DbPrunetor
 		} )() ;
 
 		const threshold = this.config.vacuum_at_gb * 1024 * 1024 * 1024 ;
-		const needed    = freePercent >= VACUUM_FREE_PERCENT || ( threshold > 0 && dbBytes >= threshold ) ;
+		const sizeTrigger = threshold > 0 && dbBytes >= threshold && free.freelist_count > 0 ;
+		const needed    = freePercent >= VACUUM_FREE_PERCENT || sizeTrigger ;
 
 		log( LOG_LEVEL.DEBUG,
 			`Vacuum check | free: ${ freePercent.toFixed( 1 ) }% (${ free.freelist_count }/${ pages.page_count }) | ` +
@@ -368,15 +435,16 @@ class DbPrunetor
 
 			if ( this.needsVacuum() )
 			{
-				this.db!.exec( "PRAGMA page_size = 8192 ; VACUUM" ) ;
-				this.db!.exec( "PRAGMA wal_checkpoint(TRUNCATE)" ) ;
+				this.db!.exec( "VACUUM" ) ;
+				this.db!.exec( "PRAGMA optimize" ) ;
+				this.checkpoint() ;
 
 				log( LOG_LEVEL.INFO, "VACUUM + WAL checkpoint done" ) ;
 			}
 			else
 			{
 				this.db!.exec( "PRAGMA optimize" ) ;
-				this.db!.exec( "PRAGMA wal_checkpoint(TRUNCATE)" ) ;
+				this.checkpoint() ;
 
 				log( LOG_LEVEL.DEBUG, "VACUUM skipped | free pages below threshold" ) ;
 			}
@@ -385,6 +453,16 @@ class DbPrunetor
 		{
 			log( LOG_LEVEL.INFO, `Compaction deferred (database in use by another instance): ${ ( err as Error ).message }` ) ;
 		}
+	}
+
+	// Run a truncating WAL checkpoint and report whether it was blocked.
+	protected checkpoint() : void
+	{
+		const result = this.db!.prepare( "PRAGMA wal_checkpoint(TRUNCATE)" ).get() as
+			{ busy : number; log : number; checkpointed : number } ;
+
+		if ( result?.busy )
+			log( LOG_LEVEL.INFO, "WAL checkpoint busy | another reader holds the WAL" ) ;
 	}
 
 	// Log database / wal / shm sizes (emitted after a real prune)
@@ -399,47 +477,37 @@ class DbPrunetor
 		) ;
 	}
 
-	// Atomic single-instance guard: exclusive-create (wx) so two opencode
-	// instances sharing one DB can never prune at once. A lock whose owner PID
-	// is gone (opencode may kill the worker mid-run) is stale and is stolen;
-	// otherwise it would block every future run forever.
-	protected acquireLock( lock : string ) : boolean
+	// Read and validate the lock owner record.
+	protected lockOwner( lock : string ) : LockOwner | null
 	{
 		try
 		{
-			writeFileSync( lock, String( process.pid ), { flag : "wx" } ) ;
-			return true ;
+			const owner = JSON.parse( readFileSync( lock, "utf-8" ) ) as Partial<LockOwner> ;
+
+			if ( typeof owner.pid != "number" || typeof owner.token != "string" || typeof owner.created != "number" )
+				return null ;
+
+			return owner as LockOwner ;
 		}
 		catch
 		{
-			if ( this.isStale( lock ) )
-			{
-				rmSync( lock, { force : true } ) ;
-
-				try
-				{
-					writeFileSync( lock, String( process.pid ), { flag : "wx" } ) ;
-					return true ;
-				}
-				catch {}
-			}
-
-			log( LOG_LEVEL.INFO, "Another prune already running — skip" ) ;
-			return false ;
+			return null ;
 		}
 	}
 
-	// A lock is stale when its owner PID is not alive anymore (ESRCH) or the
-	// file is unreadable/empty. EPERM means the process exists — keep waiting.
+	// A lock is stale when its owner PID is gone, the record is unreadable, or
+	// it outlived LOCK_TTL_MS. Worker threads share the process pid, so the TTL
+	// is what recovers a lock left by a killed worker in a live process.
 	protected isStale( lock : string ) : boolean
 	{
+		const owner = this.lockOwner( lock ) ;
+
+		if ( ! owner ) return true ;
+		if ( Date.now() - owner.created > LOCK_TTL_MS ) return true ;
+
 		try
 		{
-			const owner = Number( readFileSync( lock, "utf-8" ).trim() ) ;
-
-			if ( ! Number.isFinite( owner ) || owner <= 0 ) return true ;
-
-			process.kill( owner, 0 ) ;
+			process.kill( owner.pid, 0 ) ;
 			return false ;
 		}
 		catch ( err )
@@ -448,9 +516,59 @@ class DbPrunetor
 		}
 	}
 
-	// Release the single-instance guard
+	// Atomic single-instance guard: exclusive-create (wx). A stale lock is
+	// renamed aside before the new owner is created, so two stealers cannot
+	// both acquire it.
+	protected acquireLock( lock : string ) : boolean
+	{
+		const payload = JSON.stringify( {
+			pid : process.pid ,
+			threadId ,
+			token : this.lockToken ,
+			created : Date.now() ,
+		} ) ;
+
+		try
+		{
+			writeFileSync( lock, payload, { flag : "wx" } ) ;
+			return true ;
+		}
+		catch
+		{
+			if ( ! this.isStale( lock ) )
+			{
+				log( LOG_LEVEL.INFO, "Another prune already running — skip" ) ;
+				return false ;
+			}
+
+			const stale = `${ lock }.stale.${ this.lockToken }` ;
+
+			try
+			{
+				renameSync( lock, stale ) ;
+				rmSync( stale, { force : true } ) ;
+			}
+			catch {}
+
+			try
+			{
+				writeFileSync( lock, payload, { flag : "wx" } ) ;
+				return true ;
+			}
+			catch {}
+
+			log( LOG_LEVEL.INFO, "Another prune already running — skip" ) ;
+			return false ;
+		}
+	}
+
+	// Release the guard only when this run still owns the token.
 	protected releaseLock( lock : string ) : void
 	{
+		const owner = this.lockOwner( lock ) ;
+
+		if ( ! owner || owner.token != this.lockToken ) return ;
+
 		rmSync( lock, { force : true } ) ;
 	}
 
@@ -524,8 +642,10 @@ const IS_PRUNE_WORKER = wd?.dbPrunetorRole == "prune" ;
 
 if ( IS_PRUNE_WORKER )
 {
-	const inst = new DbPrunetor( wd.config ?? loadConfig() ) ;
-	inst.run() ;
+	if ( wd.config ) Object.assign( CONFIG, wd.config ) ;
+
+	const inst = new DbPrunetor( wd.config ?? loadConfig(), wd.lockToken ) ;
+	void inst.run() ;
 }
 
 // ─── Plugin ────────────────────────────────────────────────────────────────
@@ -546,13 +666,23 @@ export default Plugin.define( {
 		}
 
 		log( LOG_LEVEL.INFO, "Initialized" ) ;
-		notify( "Pruning opencode database… (background)" ) ;
 
 		let worker : Worker | null = null ;
+		const lock   = opts.store_path + ".prune.lock" ;
+		const token  = randomUUID() ;
 
 		try
 		{
-			worker = new Worker( new URL( import.meta.url ), { workerData : { dbPrunetorRole : "prune", config : opts } } ) ;
+			worker = new Worker( new URL( import.meta.url ), {
+				workerData : { dbPrunetorRole : "prune", config : opts, lockToken : token } ,
+			} ) ;
+
+			worker.on( "exit", () => releaseOwnLock( lock, token ) ) ;
+			worker.on( "error", ( err ) =>
+			{
+				log( LOG_LEVEL.ERROR, `Pruning worker error: ${ err.message }` ) ;
+				releaseOwnLock( lock, token ) ;
+			} ) ;
 		}
 		catch ( err )
 		{
