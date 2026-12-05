@@ -16,7 +16,7 @@
 
 - **Integrity gate** — it first proves the database is healthy. A suspect database is never pruned.
 
-- **Full prune, correct order** — deletes every session whose `time_updated` is older than `data_keep_days` (and greater than zero). In v2 the live table is `session_v2`, while sessions migrated from v1 remain in `session`; both are pruned when present. Foreign keys (`ON DELETE CASCADE` with `PRAGMA foreign_keys = ON`) remove the subtree — `session_message`, `session_part`, `session_inbox`, `instruction_entry`, `instruction_state` and `blob_ref` from `session_v2`; `message` → `part`, `session_share` and `todo` from `session` — inside one transaction. `event_sequence` has no FK: only the aggregates owned by the pruned session ids are swept, so project-level aggregates survive. Jobs, automations and `blob_v2` references are cleaned **before** the session delete, dangling `parent_id` / `fork_session_id` links are cleared, and old orphan blobs are reclaimed **after** the cascade removes their `blob_ref` rows. Projects are never deleted: opencode keeps the current project row alive for session creation. Nothing dangles.
+- **Full prune, correct order** — deletes every session whose `time_updated` is older than `data_keep_days` (and greater than zero). In v2 the live table is `session_v2`, while sessions migrated from v1 remain in `session`; both are pruned when present. Foreign keys (`ON DELETE CASCADE` with `PRAGMA foreign_keys = ON`) remove the subtree — `session_message`, `session_part`, `session_inbox`, `instruction_entry`, `instruction_state` and `blob_ref` from `session_v2`; `message` → `part`, `session_share` and `todo` from `session` — inside one transaction. `event_sequence` has no FK: only the aggregates owned by the pruned session ids are swept, so project-level aggregates survive. Jobs, automations and `blob_v2` references are cleaned **before** the session delete, dangling `parent_id` / `fork_session_id` links are cleared, and old orphan blobs are reclaimed **after** the cascade removes their `blob_ref` rows. Projects are never deleted: opencode keeps the current project row alive for session creation. Every known reference is cleaned.
 
 - **Reclaims the space** — after a run, the file is compacted (`VACUUM` + WAL truncate) when free pages reach 20% of the file or the database is at least `vacuum_at_gb` with free pages, so freed space actually returns to disk, not just to the freelist. `VACUUM` needs an exclusive lock, so when several opencode instances share the DB it is deferred to a quiet window (logged as `Compaction deferred`) instead of failing. When no `VACUUM` is needed, `PRAGMA optimize` + a WAL truncate still run cheaply.
 
@@ -34,7 +34,7 @@ flowchart TD
     B --> C{"DB healthy?"}
     C -->|"❌ no"| Z["🛑 Abort — no prune"]
     C -->|"✅ yes"| L["🔒 Acquire .prune.lock<br/>(wx create; token + TTL steal)"]
-    L -->|"❌ held"| K["🔚 Close — release own lock"]
+    L -->|"❌ held"| K["🔚 Close connection"]
     L -->|"✅ free"| G["🧹 One txn: journal + refs → DELETE sessions<br/>(FK cascade)"]
     G --> E{"Rows deleted?"}
     E -->|"❌ no"| R["📊 PRAGMA optimize<br/>🗜️ WAL truncate<br/>📝 Log: no prune needed"]
@@ -171,7 +171,7 @@ tail -f ~/.config/opencode/db-prunetor.log
 [2026-08-25T13:05:02] [INFO]: Maintenance complete
 ```
 
-`Another prune already running — skip` means the lock was held by a live run. `Compaction deferred` means `VACUUM` could not get the exclusive lock; the prune itself already committed. `WAL checkpoint busy` means another reader held the WAL.
+`Another prune already running — skip` means the lock could not be acquired (a live owner, or a lost stale-steal race). `Compaction deferred` means compaction failed — typically because another instance holds the DB — after the prune itself already committed. `WAL checkpoint busy` means another reader held the WAL.
 
 ## 💬 Notes
 
