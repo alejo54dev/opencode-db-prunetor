@@ -2,6 +2,6 @@
 	"enabled": true,             // master switch
 	"data_keep_days": 30,        // delete sessions inactive > N days (and all their data)
 	// "store_path":             // optional override db path; auto-detected if omitted
-	"vacuum_at_gb": 1,           // only VACUUM when db file >= N GB; 0 = always vacuum after a prune
+	"vacuum_at_gb": 1,           // VACUUM when free pages >= 20% or db >= N GB with free pages; 0 disables the size trigger
 	"log_level": "info",         // "silent" | "error" | "info" | "debug"
 }
