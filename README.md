@@ -1,8 +1,8 @@
 # DB Prunetor (keep opencode's brain lean)
 
-![Version](https://img.shields.io/badge/version-1.1.30-blue)
+![Version](https://img.shields.io/badge/version-1.1.33-blue)
 ![License](https://img.shields.io/badge/license-AGPL%203.0-blue)
-![OpenCode v1](https://img.shields.io/badge/OpenCode-v1-purple)
+![OpenCode v2](https://img.shields.io/badge/OpenCode-v2-purple)
 
 > opencode's SQLite database grows forever. Event-sourcing rows pile up from sessions you'll never reopen. Your AI should not choke on its own history.
 
@@ -16,9 +16,9 @@
 
 - **Integrity gate** — it first proves the database is healthy. A suspect database is never pruned.
 
-- **Full prune, correct order** — deletes all data for sessions inactive beyond `data_keep_days`: parts, messages, the event journal, session metadata and the sessions themselves. The database's own foreign keys (`ON DELETE CASCADE` with `PRAGMA foreign_keys = ON`) do the cascade: a single `DELETE FROM session` drags the whole subtree — parts, messages, todos, shares, inputs, context epochs — inside one transaction. Only `event_sequence` (the one child table with no FK to session) is swept explicitly, and dangling `parent_id` links are cleared. Projects are never deleted: opencode keeps the current project row alive for session creation. Nothing dangles.
+- **Full prune, correct order** — deletes all data for sessions inactive beyond `data_keep_days`: parts, messages, the event journal, session metadata and the sessions themselves. The database's own foreign keys (`ON DELETE CASCADE` with `PRAGMA foreign_keys = ON`) do the cascade: a single `DELETE FROM session` drags the whole subtree — parts, messages, todos, shares, inputs, context epochs — inside one transaction. `event_sequence` has no FK: only the aggregates owned by the pruned session ids are swept, so project-level aggregates survive. Jobs, automations and `blob_v2` references are cleaned before the session delete, dangling `parent_id` / `fork_session_id` links are cleared, and old orphan blobs are reclaimed after the cascade removes their `blob_ref` rows. Projects are never deleted: opencode keeps the current project row alive for session creation. Nothing dangles.
 
-- **Reclaims the space** — after a real prune, the file is compacted (`VACUUM` + WAL truncate) so the freed space actually returns to disk, not just to the freelist. `VACUUM` needs an exclusive lock, so when several opencode instances share the DB it is deferred to a quiet window (typically when no other instance holds the DB) instead of failing. On a run with nothing to prune, the WAL is still truncated cheaply so it stays bounded.
+- **Reclaims the space** — after a real prune, the file is compacted (`VACUUM` + WAL truncate) when free pages reach 20% of the file or the database is at least `vacuum_at_gb` with free pages, so freed space actually returns to disk, not just to the freelist. `VACUUM` needs an exclusive lock, so when several opencode instances share the DB it is deferred to a quiet window (typically when no other instance holds the DB) instead of failing. On a run with nothing to prune, the WAL is still truncated cheaply so it stays bounded.
 
 ## 🧠 Philosophy
 
@@ -34,13 +34,13 @@ flowchart TD
     A --> B["🗄️ Open connection<br/>(safe settings)"]
     B --> C{"DB healthy?"}
     C -->|"❌ no"| Z["🛑 Abort — no prune"]
-    C -->|"✅ yes"| L["🔒 Acquire .prune.lock<br/>(wx create; stale PID stolen)"]
+    C -->|"✅ yes"| L["🔒 Acquire .prune.lock<br/>(wx create; token + TTL steal)"]
     L -->|"❌ held"| K
-    L -->|"✅ free"| G["🧹 One txn, FK cascade:<br/>DELETE session → all children"]
+    L -->|"✅ free"| G["🧹 One txn: refs → DELETE sessions<br/>(FK cascade)"]
     G --> E{"Rows deleted?"}
     E -->|"❌ no"| R["🗜️ WAL truncate<br/>📝 Log: no prune needed"]
     R --> K
-    E -->|"✅ yes"| H{"db ≥ vacuum_at_gb?"}
+    E -->|"✅ yes"| H{"free ≥ 20% or<br/>db ≥ vacuum_at_gb?"}
     H -->|"❌ no"| O["📊 PRAGMA optimize<br/>+ WAL truncate"]
     H -->|"✅ yes"| M["🗜️ VACUUM + WAL truncate"]
     M --> J["📋 VACUUM + WAL checkpoint done<br/>Report (sizes)"]
@@ -91,7 +91,7 @@ Copy `db-prunetor.jsonc` (included in this repo) to `~/.config/opencode/` and ed
 	"enabled": true,             // master switch
 	"data_keep_days": 30,        // delete sessions inactive > N days (and all their data)
 	// "store_path":             // optional override db path; auto-detected if omitted
-	"vacuum_at_gb": 1,           // only VACUUM when db file >= N GB; 0 = always vacuum after a prune
+	"vacuum_at_gb": 1,           // VACUUM when free pages >= 20% or db >= N GB with free pages; 0 = only the free-page trigger
 	"log_level": "info",         // "silent" | "error" | "info" | "debug"
 }
 ```
@@ -102,7 +102,7 @@ Copy `db-prunetor.jsonc` (included in this repo) to `~/.config/opencode/` and ed
 | `data_keep_days` | `30` | Delete sessions inactive beyond this many days — and every table belonging to them |
 | `store_path` | *auto-detected* | Optional override for opencode's database location |
 | `log_level` | `"info"` | `"silent"`, `"error"`, `"info"`, `"debug"` |
-| `vacuum_at_gb` | `1` | Only `VACUUM` when the db file is ≥ N GB; `0` = always vacuum after a prune |
+| `vacuum_at_gb` | `1` | Also `VACUUM` when the db file is ≥ N GB and has free pages; `0` disables the size trigger (the free-page trigger stays) |
 
 **Database location is automatic.** The plugin resolves opencode's database the same way opencode itself does: it honors the `OPENCODE_DB` environment variable, and otherwise falls back to the stable default `<dataDir>/opencode.db` (`$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`). You only set `store_path` to override when necessary.
 
@@ -136,11 +136,11 @@ tail -f ~/.config/opencode/db-prunetor.log
 - **Runs on startup, off the main thread** — the plugin spawns a detached Worker that prunes while you're already using opencode, so startup is never blocked.
 - **Health first** — nothing is touched until the database proves it's healthy.
 - **Recency matters** — a session counts as "inactive" when it hasn't been touched in `data_keep_days` days. Its whole subtree goes with it; recent sessions are never touched.
-- **Orphaned rows go too** — `event_sequence` rows whose session no longer exists (cleared or migrated sessions) and `parent_id` links pointing to deleted sessions are repaired on the same run, so nothing dangles.
+- **Orphaned rows go too** — only `event_sequence` aggregates owned by the pruned sessions are removed (project-level aggregates survive); job/automation/`blob_v2` references are cleared before the delete; `parent_id` and `fork_session_id` links pointing to deleted sessions are repaired on the same run; old orphan blobs are reclaimed after their `blob_ref` rows cascade away.
 - **Your opencode stays untouched** — the plugin works on its own connection with sensible speed settings, discarded when the job is done. It never touches opencode's own connection.
-- **Space is really reclaimed** — a real `VACUUM` runs only after a real prune, so the file actually shrinks without paying the cost on every startup; when nothing is pruned only the WAL is truncated. When several opencode instances share the DB, `VACUUM` is deferred to a quiet window (logged as `Compaction deferred`) instead of failing — a quiet window (typically when no other instance holds the DB) does the compaction.
-- **Size-aware compaction** — `VACUUM` only runs when the database file is at least `vacuum_at_gb` (default `1` GB); smaller databases get `PRAGMA optimize` + a WAL truncate only, skipping the heavier `VACUUM` pass. Set `vacuum_at_gb: 0` to always `VACUUM` after a prune.
-- **Multi-instance safe** — opencode can run several instances on the same DB over WAL. The prune's `DELETE`s are safe with concurrent readers and only touch sessions inactive beyond `data_keep_days` (a live instance keeps its open session's `time_updated` fresh); an exclusive `.prune.lock` (created with `wx`, stale owner PID stolen) guarantees only one prune runs at a time.
+- **Space is really reclaimed** — a real `VACUUM` runs after a real prune when free pages are at least 20% of the file or the database is at least `vacuum_at_gb` with free pages, so the file actually shrinks without paying the cost on every startup; when nothing is pruned only the WAL is truncated. When several opencode instances share the DB, `VACUUM` is deferred to a quiet window (logged as `Compaction deferred`) instead of failing.
+- **Size- and waste-aware compaction** — `VACUUM` runs when free pages reach 20% of the file, or when the file is at least `vacuum_at_gb` (default `1` GB) and has free pages. Smaller, healthy databases get `PRAGMA optimize` + a WAL truncate only. Set `vacuum_at_gb: 0` to disable only the size trigger.
+- **Multi-instance safe** — opencode can run several instances on the same DB over WAL. The prune's `DELETE`s are safe with concurrent readers and only touch sessions inactive beyond `data_keep_days` (a live instance keeps its open session's `time_updated` fresh); an exclusive `.prune.lock` (created with `wx`, carrying a token and a TTL) guarantees only one prune runs at a time, and the parent removes its own lock if the worker exits or crashes.
 
 Less is more. :)
 
@@ -151,4 +151,4 @@ Less is more. :)
 
 ## 📄 License
 
-AGPL-3.0 — version 1.1.30
+AGPL-3.0 — version 1.1.33
