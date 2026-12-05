@@ -79,7 +79,7 @@ flowchart TD
 | `session_v2` links | `parent_id` / `fork_session_id` set to `NULL` when they point to a missing session |
 | projects | **never touched** |
 
-Every statement is guarded by `sqlite_master` checks, so the plugin also survives a database where a table does not exist yet. The whole prune runs in one transaction; the raw `blob` cleanup runs after it, and only for rows old enough that an upload in progress cannot be caught.
+Every statement is guarded by `sqlite_master` checks, so the plugin also survives a database where a table does not exist yet. The whole prune runs in one transaction: the session deletes and the `blob` cleanup that follows them are committed together, and blobs are only removed when they are old enough that an upload in progress cannot be caught.
 
 ### Connection settings
 
