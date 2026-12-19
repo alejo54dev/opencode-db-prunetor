@@ -25,7 +25,7 @@
 *	}
 *
 *	@name db-prunetor
-*	@version 1.1.30
+*	@version 1.1.31
 *	@author Alejandro Carraretto
 *	@assistant Hy3
 *	@license AGPL-3.0
@@ -220,19 +220,19 @@ class DbPrunetor
 	{
 		this.db = new Database( path ) ;
 		this.db.exec(
-			`PRAGMA journal_mode       = WAL ;
+			`PRAGMA journal_mode = WAL ;
 			 PRAGMA journal_size_limit = 0 ;
 			 PRAGMA wal_autocheckpoint = 1000 ;
-			 PRAGMA auto_vacuum        = OFF ;
-			 PRAGMA synchronous        = NORMAL ;
-			 PRAGMA temp_store         = MEMORY ;
-			 PRAGMA cache_size         = 25000 ;
-			 PRAGMA cache_spill        = ON ;
-			 PRAGMA automatic_index    = ON ;
-			 PRAGMA foreign_keys       = ON ;
+			 PRAGMA auto_vacuum = OFF ;
+			 PRAGMA synchronous = NORMAL ;
+			 PRAGMA temp_store = MEMORY ;
+			 PRAGMA cache_size = 25000 ;
+			 PRAGMA cache_spill = ON ;
+			 PRAGMA automatic_index = ON ;
+			 PRAGMA foreign_keys = ON ;
 			 PRAGMA defer_foreign_keys = OFF ;
-			 PRAGMA threads            = 4 ;
-			 PRAGMA busy_timeout       = 5000 ;`
+			 PRAGMA threads = 4 ;
+			 PRAGMA busy_timeout = 5000 ;`
 		) ;
 	}
 
@@ -267,18 +267,22 @@ class DbPrunetor
 	// creation, and dropping an empty one breaks new sessions with FK errors.
 	protected prune( days : number ) : number
 	{
-		const cutoff = `strftime( '%s', 'now', '-' || ${ days } || ' days' ) * 1000` ;
-		const before = ( this.db!.prepare( "SELECT total_changes() AS c" ).get() as { c : number } ).c ;
+		const cutoff = `STRFTIME( '%s', 'now', '-' || ${ days } || ' days' ) * 1000` ;
+		const before = ( this.db!.prepare( "SELECT TOTAL_CHANGES() AS c" ).get() as { c : number } ).c ;
 
 		this.db!.exec(
 			`BEGIN ;
 			 DELETE FROM session WHERE time_updated < ${ cutoff } ;
-			 UPDATE session SET parent_id = NULL WHERE parent_id IS NOT NULL AND parent_id NOT IN ( SELECT id FROM session ) ;
-			 DELETE FROM event_sequence WHERE aggregate_id NOT IN ( SELECT id FROM session ) ;
+			 UPDATE session
+			 SET parent_id = NULL
+			 WHERE parent_id IS NOT NULL
+			 AND parent_id NOT IN ( SELECT id FROM session ) ;
+			 DELETE FROM event_sequence
+			 WHERE aggregate_id NOT IN ( SELECT id FROM session ) ;
 			 COMMIT ;`
 		) ;
 
-		return ( this.db!.prepare( "SELECT total_changes() AS c" ).get() as { c : number } ).c - before ;
+		return ( this.db!.prepare( "SELECT TOTAL_CHANGES() AS c" ).get() as { c : number } ).c - before ;
 	}
 
 	// Reclaim space — but only when no other instance holds the DB. opencode
@@ -304,12 +308,12 @@ class DbPrunetor
 			if ( threshold > 0 && dbBytes < threshold )
 			{
 				this.db!.exec( "PRAGMA optimize" ) ;
-				this.db!.exec( "PRAGMA wal_checkpoint(TRUNCATE)" ) ;
+				this.db!.exec( "PRAGMA wal_checkpoint( TRUNCATE )" ) ;
 			}
 			else
 			{
 				this.db!.exec( "PRAGMA page_size = 8192 ; VACUUM" ) ;
-				this.db!.exec( "PRAGMA wal_checkpoint(TRUNCATE)" ) ;
+				this.db!.exec( "PRAGMA wal_checkpoint( TRUNCATE )" ) ;
 
 				log( LOG_LEVEL.INFO, "VACUUM + WAL checkpoint done" ) ;
 			}
@@ -424,7 +428,7 @@ class DbPrunetor
 			if ( deleted === 0 )
 			{
 				// Nothing to prune — truncate the WAL cheaply so it stays bounded
-				this.db!.exec( "PRAGMA wal_checkpoint(TRUNCATE)" ) ;
+				this.db!.exec( "PRAGMA wal_checkpoint( TRUNCATE )" ) ;
 
 				log( LOG_LEVEL.INFO, "No prune needed" ) ;
 				completed = true ;
